@@ -1,3 +1,7 @@
+> **New pilot** · [Trace Lab setup](studio/README.md) · [Research and experiment plan](studio/PLAN.md)
+>
+> The original system below is legacy documentation. Its regional code skips YouTube. Do not use its green runs as evidence of publication. Trace Lab is a separate, opt-in workflow.
+
 <div align="center">
 
 ```
