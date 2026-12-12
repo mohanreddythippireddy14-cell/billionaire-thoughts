@@ -2,7 +2,8 @@
 const vm=require('node:vm'),fs=require('node:fs'),assert=require('node:assert/strict');
 const src=fs.readFileSync(__dirname+'/Code.gs','utf8');
 const channel='UC'+'x'.repeat(22), duration=3600000;
-const ctx=vm.createContext({console});
+const fmt=new Intl.DateTimeFormat('en-CA',{timeZone:'America/Los_Angeles'});
+const ctx=vm.createContext({console,Utilities:{formatDate:date=>fmt.format(date)}});
 vm.runInContext(src,ctx);
 const start=Date.UTC(2026,11,13,14);
 const bytes=new Uint8Array(1200).fill(28);
@@ -28,8 +29,12 @@ function demo(){
     });
     assert.equal(opts.headers.Authorization,'Bearer mock');
     assert.equal(opts.followRedirects,false);
-    if(url.includes('/channels?'))return reply(200,{items:[{id:s.channel}]});
+    if(url.includes('/channels?'))return reply(200,{items:[{id:s.channel,snippet:{title:"Simulated"}}]});
     if(url.includes('uploadType=resumable')){
+      if(s.block){
+        const reason=s.block;s.block=null;
+        return reply(reason==='uploadLimitExceeded'?400:403,{error:{errors:[{reason}]}});
+      }
       s.count++; s.offset=0;
       const meta=JSON.parse(opts.payload);
       s.docs.push(meta);
@@ -63,11 +68,15 @@ function demo(){
   return s;
 }
 
-test('One hundred years of puzzle supply at two per week',()=>{
+test('Generate and validate 10,440 distinct puzzles',()=>{
+  const histories=Array.from({length:6},()=>[]);
   const used=new Set(), histogram=[0,0,0,0,0,0], buckets=new Map();
   let highest=0;
   for(let n=1;n<=10440;n++){
-    const p=ctx.puzzle(n,id=>used.has(id));
+    const history=histories[(n-1)%6];
+    const p=ctx.puzzle(n,(id,key)=>used.has(id)||ctx.similar(history,key));
+    assert.ok(!ctx.similar(history,p.signature));
+    history.unshift(p.signature);history.length=Math.min(18,history.length);
     assert.ok(!used.has(p.id)); used.add(p.id);
     const k=ctx.bucket(p.id);
     buckets.set(k,(buckets.get(k)||0)+17);
@@ -75,6 +84,7 @@ test('One hundred years of puzzle supply at two per week',()=>{
     assert.ok(p.title.length<=100 && p.description.length<5000);
     assert.ok(!/[<>]/.test(p.title+p.description));
     assert.ok(p.answer>0);
+    if(n%401===0)assert.equal(p.id,ctx.puzzle(n,null,p.attempt).id);
     for(const msg of [p.question,p.rule,...p.steps]){
       assert.ok(!/[^a-z0-9 .,+!?#=:/-]/i.test(msg),msg);
       const words=msg.split(' ');let len=0,lines=1;
@@ -103,9 +113,9 @@ test('Private start, repeat calls and verified public schedule',()=>{
   const s=demo();
   assert.equal(s.run(),'VERIFIED private #1');
   assert.equal(s.run(),'IDLE');
-  assert.equal(s.run(71),'IDLE');
+  assert.equal(s.run(0.1),'IDLE');
   assert.equal(s.run(72),'VERIFIED public #2');
-  assert.equal(s.run(73),'IDLE');
+  assert.equal(s.run(72.1),'IDLE');
   assert.equal(s.run(168),'VERIFIED public #3');
   assert.equal(s.count,3);
 });
@@ -130,7 +140,7 @@ test('Expired attempt is never reinserted',()=>{
   const s=demo();s.breakAt=1;
   assert.throws(()=>s.run());s.expired=true;
   assert.equal(s.run(1),'QUARANTINED');s.expired=false;
-  assert.equal(s.run(2),'IDLE');assert.equal(s.run(24),'VERIFIED private #2');
+  assert.equal(s.run(2),'VERIFIED private #2');
   assert.equal(s.read().skipped,1);
 });
 test('Delayed processing checks the ID without resending',()=>{
@@ -161,11 +171,78 @@ test('Off mode and dormant state',()=>{
   s.mode='public';ctx.persist(s.store,{active:false});
   assert.equal(s.run(),'OFF');assert.equal(s.sends,0);
 });
-test('Two years of hourly ticks',()=>{
+test('Default daily pacing and duplicate triggers',()=>{
   const s=demo();
-  for(let h=0;h<730*24;h++)s.run(h);
-  assert.equal(s.read().verified,209);
-  assert.equal(new Set(s.docs.map(x=>x.snippet.title)).size,209);
+  const totals=[];
+  for(let day=0;day<4;day++){
+    const count=s.count;
+    for(let j=0;j<288;j++){
+      const n=day*24+j/12;
+      s.run(n);assert.equal(s.run(n),'IDLE');
+    }
+    totals.push(s.count-count);
+  }
+  console.log('Four rolling days',totals);
+  assert.ok(totals.every(n=>n<=100 && n>=98));
+  assert.equal(s.count,s.read().verified);
+  assert.equal(new Set(s.docs.map(x=>x.snippet.title)).size,s.count);
+});
+test('Channel limit backs off for 24h then paces at the observed level',()=>{
+  const s=demo();
+  for(let i=0;i<5;i++)s.run(i);
+  s.block='uploadLimitExceeded';
+  assert.equal(s.run(5),'CHANNEL_LIMIT');
+  assert.equal(s.read().target,5);
+  assert.equal(s.run(28.99),'COOLDOWN');
+  assert.equal(s.run(29),'VERIFIED public #6');
+  assert.equal(s.run(30),'IDLE');
+  assert.equal(s.count,6);
+});
+test('Project quota waits for midnight PT, independently of channel',()=>{
+  const s=demo();s.block='quotaExceeded';
+  assert.equal(s.run(),'PROJECT_LIMIT');
+  assert.equal(s.run(17.99),'COOLDOWN');
+  assert.equal(s.run(18.05),'VERIFIED private #1');
+  assert.equal(s.read().requests,1);
+  assert.equal(s.read().target,100);
+});
+test('Pacific resets handle daylight saving changes',()=>{
+  for(const [from,to] of [['2026-03-08T08:00Z','2026-03-09T07:00Z'],['2026-11-01T07:00Z','2026-11-02T08:00Z']]){
+    const ms=ctx.quotaReset(Date.parse(from))-Date.parse(to);
+    assert.ok(ms>=0 && ms<60000);
+  }
+});
+test('Budget recovery and bounded history',()=>{
+  const s=demo();
+  s.store.setProperty('run-meter',JSON.stringify([[Math.floor(start/duration),85*60000]]));
+  assert.equal(ctx.metered(s.store,start,()=>true),'RUNTIME_BUDGET');
+  assert.equal(ctx.metered(s.store,start+26*duration,()=>true),true);
+  for(let i=0;i<50000;i++)ctx.remember(s.store,ctx.digest(String(i)));
+  const size=[...s.props].reduce((a,[k,v])=>a+k.length+v.length,0);
+  console.log('Property bytes after 50,000 signatures',size);
+  assert.ok(size<400000);
+  assert.ok(ctx.seenBefore(s.store,ctx.digest('49999')));
+});
+test('Consent, single trigger, idempotent install and pause',()=>{
+  const s=demo();
+  const triggers=[];
+  ctx.PropertiesService={getScriptProperties:()=>s.store};
+  ctx.LockService={getScriptLock:()=>({tryLock:()=>true,releaseLock(){}})};
+  ctx.ScriptApp.getProjectTriggers=()=>triggers.slice();
+  ctx.ScriptApp.deleteTrigger=t=>triggers.splice(triggers.indexOf(t),1);
+  ctx.ScriptApp.newTrigger=name=>({timeBased(){return this;},everyMinutes(n){assert.equal(n,5);return this;},
+    create(){const t={getHandlerFunction:()=>name};triggers.push(t);return t;}});
+  const render=ctx.movie;
+  ctx.movie=()=>bytes;
+  assert.throws(()=>ctx.startPublic(),/authorizeChannel/);
+  assert.equal(ctx.authorizeChannel(),channel);
+  assert.equal(s.count,0);
+  assert.equal(ctx.startPublic(),'VERIFIED private #1');
+  assert.equal(ctx.startPublic(),'IDLE');
+  assert.equal(triggers.length,1);
+  assert.equal(ctx.stop(),'STOPPED');assert.equal(ctx.tick(),'OFF');
+  assert.equal(triggers.length,0);
+  ctx.movie=render;
 });
 if(process.argv.includes('--media'))test('All six real encoded videos via simulated resumable transfer',()=>{
   const s=demo();

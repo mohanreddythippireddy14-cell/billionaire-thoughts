@@ -1,8 +1,14 @@
-// Pocket Proof | paste into a private standalone Apps Script, V8 runtime.
-// Run identify() first, then set the channel ID and distribution ONCE.
-// Calling install() authorizes a real private test and the selected future schedule.
-const CHANNEL_ID = '';
-const DISTRIBUTION = 'off';  // 'off', 'private', 'unlisted' or 'public'
+// Pocket Proof | private standalone Apps Script, V8 runtime.
+// Run authorizeChannel() and check the displayed channel before starting.
+// startPublic() uploads one private trial and authorizes recurring public videos.
+// startPrivate() and startUnlisted() select other visibilities. stop() pauses delivery.
+// Read https://www.youtube.com/t/terms and confirm content rights before enabling.
+// The two strings below allow optional custom title and description prefixes.
+const TITLE_PREFIX = '';
+const DESCRIPTION_PREFIX = '';
+const API_ALLOWANCE = 100; // Default project videos.insert bucket per Pacific date.
+const DAY_MS = 86400000;
+const RUN_BUDGET_MS = 85 * 60000; // leave room for idle triggers and account overhead
 const BRAND = 'POCKET PROOF';
 const TOPICS = ['Squares','Routes','Islands','Balance','Maze','Fence'];
 const WIDTH = 720, HEIGHT = 1280, FPS = 4, SECONDS = 20;
@@ -111,7 +117,7 @@ function solve(type,g,n) {
     if(!det || x===y || b===d || a===c || a+b>5 || c+d>5 || e+f>5 ||
        (a===e && b===f) || (c===e && d===f)) return;
     const solutions=[];
-    for(let r=1;r<=12;r++) for(let s=1;s<=12;s++)
+    for(let r=1;r<=72;r++) for(let s=1;s<=72;s++)
       if(a*r+b*s===u && c*r+d*s===v) solutions.push(e*r+f*s);
     requireOK(solutions.length===1,'Ambiguous puzzle');
     const m=Math.abs(det), z=Math.abs(u*d-v*b);
@@ -158,13 +164,14 @@ function solve(type,g,n) {
     'Start with four sides per tile. Each of the '+pairs+' shared edges hides two sides, leaving '+(4*on-2*pairs)+' exposed edges.');
 }
 
-function puzzle(number,used) {
+function puzzle(number,used,from=0) {
   const type=(number-1)%6;
-  for(let attempt=0;attempt<1000;attempt++) {
+  for(let attempt=from;attempt<1000;attempt++) {
     const rng=stream(Math.imul(number,0x9e3779b1)^Math.imul(attempt+1,0x85ebca6b));
     const n=[5+rng(2),5+rng(2),6+rng(2),0,7+rng(2),5+rng(2)][type];
     const density=[74,74,46,0,66,57][type];
-    const g=type===3 ? [3,3,3,3,12,12,3,3].map(k=>1+rng(k)) :
+    const bound=number<=6?12:72;
+    const g=type===3 ? [3,3,3,3,bound,bound,3,3].map(k=>1+rng(k)) :
       Array.from({length:n*n},()=>Number(rng(100)<density));
     if(type===1||type===4)g[0]=g[n*n-1]=1;
     const data=solve(type,g,n);
@@ -174,11 +181,11 @@ function puzzle(number,used) {
     const [a,b,c,d,x,y,e,f]=g;
     const key=type===3 ? [eq(...g),eq(b,a,d,c,y,x,f,e)].sort()[0] : canonical(g,n);
     const id=digest(type+'|'+key);
-    if(used && used(id))continue;
+    if(used && used(id,key))continue;
     const num=String(number).padStart(3,'0');
-    return {...data,type,g,n,id,number,attempt,
-      title:data.title+' / '+(n?n+' by '+n+' board':(a+b+c+d)+' shapes in two rows')+' #'+num,
-      description:data.rule+'\n\n'+data.detail+' Answer: '+data.answer+'.\n\n'+BRAND+' / '+num+' #LogicPuzzles #Shorts'};
+    return {...data,type,g,n,id,number,attempt,signature:key,
+      title:TITLE_PREFIX+data.title+' / '+(n?n+' by '+n+' board':(a+b+c+d)+' shapes in two rows')+' #'+num,
+      description:DESCRIPTION_PREFIX+data.rule+'\n\n'+data.detail+' Answer: '+data.answer+'.\n\n'+BRAND+' / '+num+' #LogicPuzzles #Shorts'};
   }
   throw new Error('No verified new puzzle within the search budget.');
 }
@@ -265,7 +272,7 @@ function paint(p,t) {
   }
   rect(78,oy+20,8,7,6);
   text(BRAND,245,77,3,3);
-  text('#'+String(p.number).padStart(3,'0'),567,77,3,accent,140);
+  text('#'+String(p.number).padStart(3,'0'),567,77,3,accent,190);
   const titleScale=Math.min(8,Math.floor(600/(6*p.question.length-1)));
   text(p.question,center,154,titleScale,2);
   text(p.question,center,148,titleScale,3);
@@ -568,6 +575,17 @@ function response(url,method,headers,payload,contentType){
   catch(_) { throw new Error('Network interrupted. The next trigger will retry.'); }
   const code=r.getResponseCode(), hdr={};
   for(const [key,value] of Object.entries(r.getHeaders()))hdr[key.toLowerCase()]=String(value);
+  if (code>=400 && ![404,410].includes(code)) {
+    let reason='';
+    try {
+      const error=JSON.parse(r.getContentText()).error;
+      reason=(error.errors||[]).map(x=>x.reason).join(' ');
+    } catch (_) {} // Never include tokens, URLs, or a raw response in logs.
+    if (/uploadLimitExceeded/i.test(reason)) throw new Error('CHANNEL_LIMIT');
+    if (/quotaExceeded|dailyLimitExceeded/i.test(reason)) throw new Error('PROJECT_LIMIT');
+    if (code===429 || /rateLimitExceeded/i.test(reason)) throw new Error('SLOW_DOWN');
+    if (code===401 || code===403) throw new Error('AUTH_REQUIRED');
+  }
   return {code,hdr,json:()=>JSON.parse(r.getContentText())};
 }
 
@@ -583,8 +601,9 @@ function owner(){
   return rows[0];
 }
 
-function identify(){
+function authorizeChannel(){
   const ch=owner();
+  PropertiesService.getScriptProperties().setProperty('approved-id',ch.id);
   console.log('Authorized channel: '+ch.snippet.title+' / '+ch.id);
   return ch.id;
 }
@@ -593,7 +612,7 @@ function initiate(p,visibility,size) {
   requireOK(['private','public','unlisted'].includes(visibility),'Invalid visibility');
   const meta={snippet:{title:p.title,description:p.description,categoryId:'27',defaultLanguage:'en'},
               status:{privacyStatus:visibility,selfDeclaredMadeForKids:false}};
-  requireOK(meta.snippet.title.length<=100 && !/[<>]/.test(p.title+p.description),'Bad metadata');
+  requireOK(meta.snippet.title.length<=100 && p.description.length<=1200 && !/[<>]/.test(p.title+p.description),'Bad metadata');
   const r=response(BEGIN,'post',{'X-Upload-Content-Length':String(size),'X-Upload-Content-Type':MIME},
                    JSON.stringify(meta),'application/json; charset=UTF-8');
   requireOK(r.code===200 && r.hdr.location,'Upload initiation failed: HTTP '+r.code);
@@ -636,22 +655,104 @@ function checkVideo(task,channel) {
 
 function bucket(id){return 'used-'+id.slice(0,2);}
 function seenBefore(store,id){return (store.getProperty(bucket(id))||'').includes('|'+id+'|');}
+function similar(history,key){
+  // Require a meaningful change from each recent board in this format.
+  return history.some(prev=>{
+    if(key.includes(',')){
+      const left=key.split(','),right=prev.split(',');
+      return left.filter((n,i)=>right[i]!==n).length<3;
+    }
+    if(prev.length!==key.length)return false;
+    let different=0;
+    for(let i=0;i<key.length;i++)if(prev[i]!==key[i])different++;
+    return different<Math.ceil(.20*key.length);
+  });
+}
+
 function remember(store,id){
   if(seenBefore(store,id))return;
   const k=bucket(id);
+  // 256 independent rolling buckets, each at most 80 puzzle signatures.
+  // Keeps state bounded as the episode number grows. Never resets the sequence.
   const value=(store.getProperty(k)||'|')+id+'|';
-  requireOK(value.length<=8700,'History capacity reached.');
-  store.setProperty(k,value);
+  store.setProperty(k,value.slice(-1361));
 }
 
-function slotAt(now){
-  const india=new Date(now+330*60000);
-  const date=india.toISOString().slice(0,10);
-  return {date,due:[0,3].includes(india.getUTCDay()) && india.getUTCHours()>=19};
+function pacificDay(ms){
+  return Utilities.formatDate(new Date(ms),'America/Los_Angeles','yyyy-MM-dd');
+}
+
+function quotaReset(ms){
+  const d=pacificDay(ms);
+  let lo=ms,hi=ms+26*HOUR;
+  while(hi-lo>60000){
+    const mid=Math.floor((hi+lo)/2);
+    if(pacificDay(mid)===d)lo=mid;else hi=mid;
+  }
+  return hi;
 }
 
 function initial(channel,mode){
-  return {version:1,channel,mode,next:1,verified:0,trial:false,skipped:0,active:true};
+  return {version:2,channel,mode,next:1,verified:0,trial:false,skipped:0,active:true,
+          target:API_ALLOWANCE,recent:[],after:0,quotaDay:'',requests:0};
+}
+
+function due(state,now){
+  const day=pacificDay(now);
+  if(state.quotaDay!==day){state.quotaDay=day;state.requests=0;}
+  state.recent=state.recent.filter(t=>now-t<DAY_MS);
+  if(state.resumeAt>now)return false;
+  if(state.task)return true;
+  if(state.requests>=API_ALLOWANCE || state.recent.length>=state.target)return false;
+  return now>=state.after;
+}
+
+// Pace evenly. A late tick never causes a batch of posts on one invocation.
+function reserve(store,state,now){
+  state.requests++;
+  const interval=DAY_MS/state.target;
+  state.after=Math.max(now-5*60000,state.after||now)+interval;
+  persist(store,state);
+}
+
+function cooldown(store,now,error) {
+  const s=JSON.parse(store.getProperty('proof-v1'));
+  if(!s)throw error;
+  let delay=0;
+  switch(error.message){
+    case 'CHANNEL_LIMIT':
+      // Only count this project's uploads. Other devices can consume the same limit.
+      s.target=Math.max(1,Math.min(s.target,s.recent.filter(t=>now-t<DAY_MS).length));
+      delay=DAY_MS;s.after=now+delay;s.raiseAfter=now+8*DAY_MS;
+      break;
+    case 'PROJECT_LIMIT': delay=quotaReset(now)-now;break;
+    case 'SLOW_DOWN': delay=60*60000;break;
+    case 'AUTH_REQUIRED':
+      s.resumeAt=now+6*HOUR;s.reason=error.message;persist(store,s);
+      throw new Error('Google access refused. Check permissions and enabled APIs.');
+    default:
+      // Retain session checkpoints even on non-quota failures.
+      s.failures=(s.failures||0)+1;
+      s.resumeAt=now+Math.min(6*HOUR,300000*Math.pow(2,Math.min(7,s.failures-1)));
+      s.reason='RETRY';persist(store,s);throw error;
+  }
+  s.resumeAt=now+delay;s.reason=error.message;persist(store,s);
+  return s.reason;
+}
+
+function cycle(store,now,channel,mode,encode){
+  const state=JSON.parse(store.getProperty('proof-v1')||'null');
+  if(!state || !state.active || mode==='off')return 'OFF';
+  requireOK(state.version===2 && state.channel===channel && state.mode===mode,'Channel or mode changed.');
+  if(state.resumeAt>now)return 'COOLDOWN';
+  if(state.raiseAfter && now>=state.raiseAfter && state.target<API_ALLOWANCE){
+    state.target++;state.raiseAfter=now+7*DAY_MS;
+  }
+  if(!due(state,now))return 'IDLE';
+  try{
+    const result=advance(store,state,now,channel,mode,encode);
+    return result;
+  }catch(err){return cooldown(store,now,err);}
 }
 
 function persist(store,state){
@@ -667,26 +768,26 @@ function fingerprint(data){
 }
 
 // One state transition per saved checkpoint. Simulations use this same code path.
-function cycle(store,now,channel,mode,encode){
-  const start=Date.now(), state=JSON.parse(store.getProperty('proof-v1')||'null');
-  if(!state || !state.active || mode==='off')return 'OFF';
-  requireOK(state.version===1 && state.channel===channel && state.mode===mode,'Configuration changed. Run install again.');
-  const slot=slotAt(now);
-  if(!state.task && state.trial && (!slot.due || state.date===slot.date))return 'IDLE';
-  if(!state.task && state.date===slot.date)return 'IDLE';
+function advance(store,state,now,channel,mode,encode){
+  const start=Date.now();
+  state.resumeAt=0;state.reason='';
   requireOK(owner().id===channel,'Channel mismatch. Nothing sent.');
   let bytes, receipt;
   if(!state.task){
-    const p=puzzle(state.next,id=>seenBefore(store,id));
+    const hk='boards-'+((state.next-1)%6);
+    const history=JSON.parse(store.getProperty(hk)||'[]');
+    const p=puzzle(state.next,(id,key)=>similar(history,key)||seenBefore(store,id));
     const visibility=state.trial?mode:'private';
     bytes=encode(p);
     requireOK(bytes.length>1000 && bytes.length<18000000,'Movie size out of bounds');
+    reserve(store,state,now);
     const url=initiate(p,visibility,bytes.length);
     // No data leaves this process before the upload session has been saved.
-    state.task={url,number:p.number,key:p.id,mode:visibility,size:bytes.length,
+    state.task={url,number:p.number,key:p.id,attempt:p.attempt,mode:visibility,size:bytes.length,
                 created:now,hash:fingerprint(bytes)};
-    state.date=slot.date;
+    state.last=now;
     persist(store,state);
+    store.setProperty(hk,JSON.stringify([p.signature,...history].slice(0,18)));
     receipt={offset:0};
   }
   const task=state.task;
@@ -694,7 +795,7 @@ function cycle(store,now,channel,mode,encode){
     if(!receipt)receipt=progress(response(task.url,'put',
       {'Content-Range':'bytes */'+task.size},[],MIME),task.size);
     if(receipt.offset!==undefined && !bytes){
-      const p=puzzle(task.number,id=>id!==task.key && seenBefore(store,id));
+      const p=puzzle(task.number,null,task.attempt);
       requireOK(p.id===task.key,'Saved puzzle differs');
       bytes=encode(p);
       requireOK(task.size===bytes.length && fingerprint(bytes)===task.hash,'Pending media differs');
@@ -708,27 +809,28 @@ function cycle(store,now,channel,mode,encode){
     if(receipt.expired){
       // A lost acknowledgement may mean the video is already online. Never re-insert it.
       remember(store,task.key);
-      state.skipped++;state.next++;state.date=slot.date;
+      state.skipped++;state.next++;state.last=now;
       delete state.task;
       persist(store,state);
       return 'QUARANTINED';
     }
     requireOK(receipt.id,'Missing receipt');
     task.video=receipt.id;
+    state.recent.push(now);
     delete task.url;
     persist(store,state);
   }
   if(!checkVideo(task,channel)){
     if(now-task.created<48*HOUR)return 'PROCESSING';
     remember(store,task.key);
-    state.skipped++;state.next++;state.date=slot.date;
+    state.skipped++;state.next++;state.last=now;
     delete state.task;
     persist(store,state);
     return 'QUARANTINED';
   }
   remember(store,task.key);
-  state.trial=true;state.verified++;state.next++;
-  state.date=slot.date;
+  state.trial=true;state.verified++;state.next++;state.failures=0;
+  state.last=now;
   const message='VERIFIED '+task.mode+' #'+task.number;
   delete state.task;
   persist(store,state);
@@ -742,9 +844,34 @@ function locked(fn){
   finally {lock.releaseLock();}
 }
 
+// Keep a rolling cost estimate separate from the transfer checkpoint. Reserve
+// a full execution before work so that even a hard timeout cannot reset the meter.
+function metered(store,now,fn){
+  const meter=JSON.parse(store.getProperty('run-meter')||'[]');
+  const hour=Math.floor(now/HOUR);
+  while(meter.length && meter[0][0]<hour-24)meter.shift();
+  const total=meter.reduce((sum,row)=>sum+row[1],0);
+  if(total>=RUN_BUDGET_MS)return 'RUNTIME_BUDGET';
+  if(!meter.length||meter[meter.length-1][0]!==hour)meter.push([hour,0]);
+  const bucket=meter[meter.length-1];
+  bucket[1]+=360000;
+  store.setProperty('run-meter',JSON.stringify(meter));
+  const t=Date.now();
+  try{return fn();}
+  finally{
+    bucket[1]+=Math.max(250,Date.now()-t)-360000;
+    store.setProperty('run-meter',JSON.stringify(meter));
+  }
+}
+
 function tick(){
-  const result=locked(store=>cycle(store,Date.now(),CHANNEL_ID,DISTRIBUTION,movie));
-  console.log(result);
+  const result=locked(store=>{
+    const state=JSON.parse(store.getProperty('proof-v1')||'null');
+    if(!state||!state.active)return 'OFF';
+    const now=Date.now();
+    return metered(store,now,()=>cycle(store,now,state.channel,state.mode,movie));
+  });
+  if(!['IDLE','COOLDOWN'].includes(result))console.log(result);
   return result;
 }
 
@@ -752,23 +879,30 @@ function ourTriggers(){
   return ScriptApp.getProjectTriggers().filter(t=>t.getHandlerFunction()==='tick');
 }
 
-// By running install you authorize a private test and automatic videos using
-// the configured visibility, titles and descriptions. Check YouTube's terms
-// https://www.youtube.com/t/terms and rights before activating this account.
-function install(){
-  requireOK(/^UC[\w-]{22}$/.test(CHANNEL_ID),'Set CHANNEL_ID from identify().');
-  requireOK(['private','public','unlisted'].includes(DISTRIBUTION),'Choose DISTRIBUTION first.');
-  requireOK(owner().id===CHANNEL_ID,'Wrong channel selected');
-  locked(store=>{
-    const s=JSON.parse(store.getProperty('proof-v1')||'null')||initial(CHANNEL_ID,DISTRIBUTION);
-    requireOK(s.channel===CHANNEL_ID,'Existing channel differs');
-    requireOK(!s.task || s.mode===DISTRIBUTION,'Resolve pending attempt before switching modes');
-    s.mode=DISTRIBUTION;s.active=true;
-    persist(store,s);
+// Explicit entry points. Running authorizeChannel alone creates no scheduled work.
+function startPublic(){return install_('public');}
+function startPrivate(){return install_('private');}
+function startUnlisted(){return install_('unlisted');}
+
+function install_(mode){
+  requireOK(['public','unlisted','private'].includes(mode),'Invalid visibility.');
+  const id=owner().id;
+  const installed=locked(store=>{
+    requireOK(id===store.getProperty('approved-id'),'Run authorizeChannel and verify the logged ID first.');
+    const s=JSON.parse(store.getProperty('proof-v1')||'null')||initial(id,mode);
+    requireOK(s.version===2 && s.channel===id,'Existing installation differs.');
+    requireOK(!s.task || s.mode===mode,'Resolve the pending upload before switching modes.');
     const old=ourTriggers();
-    ScriptApp.newTrigger('tick').timeBased().everyHours(1).create();
-    old.forEach(trigger=>ScriptApp.deleteTrigger(trigger));
+    const trigger=ScriptApp.newTrigger('tick').timeBased().everyMinutes(5).create();
+    try {
+      s.mode=mode;s.active=true;persist(store,s);
+    } catch(err) {
+      ScriptApp.deleteTrigger(trigger);throw err;
+    }
+    old.forEach(t=>ScriptApp.deleteTrigger(t));
+    return true;
   });
+  requireOK(installed===true,'A run is busy. Retry when it finishes.');
   return tick();
 }
 
@@ -785,7 +919,10 @@ function status(){
   const state=JSON.parse(PropertiesService.getScriptProperties().getProperty('proof-v1')||'null');
   if(!state)return console.log('Unconfigured');
   console.log(JSON.stringify({active:state.active,mode:state.mode,next:state.next,trial:state.trial,
-    verified:state.verified,quarantined:state.skipped,pending:!!state.task,lastDate:state.date}));
+    verified:state.verified,quarantined:state.skipped,pending:!!state.task,
+    channel:state.channel,targetPerDay:state.target,localAttemptsPT:state.requests,asOf:state.quotaDay,
+    last24h:state.recent.filter(t=>Date.now()-t<DAY_MS).length,
+    pause:state.resumeAt>Date.now()?state.reason:'',resume:state.resumeAt>Date.now()?new Date(state.resumeAt).toISOString():null}));
 }
 
 function benchmark(){
