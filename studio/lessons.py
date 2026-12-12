@@ -159,7 +159,7 @@ def copy_list():
     print(a)
 
 
-@lesson('Logic', 'Is False truthy?', 'False', 'True', (
+@lesson('Logic', 'Is "False" truthy?', 'False', 'True', (
     (1, 'The quotes make this a string.', 'strip', 'F a l s e', ''),
     (1, 'There are five characters inside.', 'math', 'len(s)', '5'),
     (2, 'Every nonempty Python string is truthy.', 'math', 'bool(s)', 'True')),
